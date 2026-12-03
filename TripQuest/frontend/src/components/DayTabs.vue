@@ -1,0 +1,8 @@
+<script setup lang="ts">
+import type {TripDay} from '../store';
+defineProps<{days:TripDay[];selected:number;disabled?:boolean}>();
+defineEmits<{select:[day:number]}>();
+const labels:Record<string,string>={draft:'待核对',planned:'待出发',active:'进行中',finished:'已完成'};
+</script>
+<template><nav v-if="days.length>1" class="day-tabs" aria-label="旅行日期"><button v-for="day in days" :key="day.day_number" :class="{selected:selected===day.day_number}" :disabled="disabled" :aria-pressed="selected===day.day_number" @click="$emit('select',day.day_number)"><strong>第 {{day.day_number}} 天 <span>{{labels[day.status]}}</span></strong><small>{{day.city}} · {{day.title}}</small></button></nav></template>
+<style scoped>.day-tabs{display:flex;gap:10px;overflow-x:auto;padding:2px 2px 12px;margin-bottom:15px;scrollbar-width:thin;scrollbar-color:#d8dbb6 transparent}.day-tabs button{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:7px;min-width:170px;max-width:240px;flex-shrink:0;text-align:left;padding:14px 16px;border:1px solid #e2dac2;background:#fff9ec;border-radius:13px;color:#9b8e6e}.day-tabs button.selected{background:#edf0d9;border-color:#a8b577;color:#6f8342}.day-tabs strong{font-size:14px;font-weight:600;width:100%;display:flex;gap:15px;align-items:center}.day-tabs strong span{font-size:10px;font-weight:400;color:#a2a67a;margin-left:auto}.day-tabs small{font-size:11px;white-space:nowrap;max-width:210px;overflow:hidden;text-overflow:ellipsis}@media(max-width:540px){.day-tabs{gap:8px;margin-bottom:10px;padding-bottom:10px}.day-tabs button{min-width:145px;padding:11px 13px}.day-tabs strong{font-size:13px}.day-tabs small{font-size:10px;max-width:170px}}</style>

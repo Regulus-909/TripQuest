@@ -1,0 +1,17 @@
+# Local configuration and personal data
+.env
+.env.*
+!.env.example
+*.sqlite3*
+*.sqlite
+*.db
+*.db-*
+
+# Dependencies, build output, and local files
+.venv/
+node_modules/
+dist/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.DS_Store
