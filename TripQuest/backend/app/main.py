@@ -720,6 +720,7 @@ def navigation_guide_context(trip, body):
     stop = next((s for s in stops if s['id'] == body.stop_id), {})
     return {'day_number': body.day_number, 'day_title': day.get('title', ''),
             'day_summary': day.get('summary', ''), 'source_excerpt': stop.get('source_excerpt', ''),
+            'stop_address': stop.get('address', ''),
             'neighboring_stops': [s['name'] for s in stops], 'original_guide': trip.get('content', '')[:10000],
             'traveler_clarifications': trip.get('review_transcript', '')[-8000:]}
 
@@ -907,19 +908,31 @@ async def edit_stop(trip_id: str, stop_id: str, body: StopEdit):
     number = stop.get('day_number', 1)
     require_editable(trip, number)
     updates = body.model_dump(exclude={'day_number'}, exclude_unset=True)
-    if body.name != stop['name'] and 'place' not in updates:
-        updates['place'] = None
-    if body.name != stop['name']:
+    name_changed = body.name != stop['name']
+    address_changed = 'address' in updates and updates['address'] != stop.get('address', '')
+    if (name_changed or address_changed) and 'place' not in updates:
+        updates.update(place=None, navigation_manual=False, navigation_mode='', navigation_reason='')
+    if name_changed:
         try:
             updates.update(await guide_planner.plan_added_stop(body.name, get_day(trip, number),
                 [other for other in stops_on_day(trip, number) if other['id'] != stop_id]))
         except Exception:
             raise HTTPException(502, 'AI 暂时未能安排这个地点的逗留时长，请重试；原有行程已保留。')
-    if body.name != stop['name'] or ('place' in updates and updates['place'] != stop.get('place')):
+    def location_key(place):
+        return (place['uid'], place['lng'], place['lat']) if place else None
+
+    place_changed = 'place' in updates and location_key(updates['place']) != location_key(stop.get('place'))
+    confirmed_changed = updates.get('confirmed', stop['confirmed']) != stop['confirmed']
+    old_route = get_day(trip, number).get('route') or {}
+    demo_order_changed = old_route.get('provider') == 'demo' and any(
+        key in updates and updates[key] != stop.get(key) for key in ('period', 'order_locked')
+    )
+    if name_changed or address_changed or place_changed:
         stop.pop('navigation_evidence', None)
     stop.update(updates)
-    invalidate_day(trip, number)
-    return save(trip, require_existing=True)
+    if name_changed or address_changed or place_changed or confirmed_changed or demo_order_changed:
+        invalidate_day(trip, number)
+    return save(trip, require_existing=True, expected_updated_at=trip['updated_at'])
 
 
 @app.delete('/api/v1/trips/{trip_id}/stops/{stop_id}')
@@ -966,10 +979,13 @@ def set_route_transport(trip_id: str, body: RouteTransport):
 def set_origin(trip_id: str, body: Origin):
     trip = load(trip_id)
     require_editable(trip, body.day_number)
-    get_day(trip, body.day_number)['origin']['name'] = body.name
-    get_day(trip, body.day_number)['origin']['place'] = body.place.model_dump() if body.place else None
+    origin = get_day(trip, body.day_number)['origin']
+    place = body.place.model_dump() if body.place else None
+    if origin['name'] == body.name and origin.get('place') == place:
+        return trip
+    origin.update(name=body.name, place=place)
     invalidate_day(trip, body.day_number)
-    return save(trip, require_existing=True)
+    return save(trip, require_existing=True, expected_updated_at=trip['updated_at'])
 
 
 class Plan(BaseModel):
@@ -1041,6 +1057,7 @@ class RouteGap(BaseModel):
 class BrowserRoutePlan(BaseModel):
     day_number: int = Field(default=1, ge=1, le=30)
     transport: Literal['walking', 'driving', 'cycling', 'mixed', 'taxi'] = 'walking'
+    expected_updated_at: str | None = Field(default=None, max_length=64)
     partial: bool = False
     gaps: list[RouteGap] = Field(default_factory=list, max_length=8)
     legs: list[BrowserRouteLeg] = Field(min_length=1, max_length=8)
@@ -1049,6 +1066,8 @@ class BrowserRoutePlan(BaseModel):
 @app.post('/api/v1/trips/{trip_id}/plan/browser')
 def save_browser_route(trip_id: str, body: BrowserRoutePlan):
     trip = load(trip_id)
+    if body.expected_updated_at is not None and body.expected_updated_at != trip['updated_at']:
+        raise HTTPException(409, '行程已修改，旧算路结果未保存，请重试')
     require_editable(trip, body.day_number)
     day = get_day(trip, body.day_number)
     stops = sorted(stops_on_day(trip, body.day_number), key=lambda s: s['original_order'])
@@ -1094,7 +1113,7 @@ def save_browser_route(trip_id: str, body: BrowserRoutePlan):
         stop['plan_order'] = index
     trip['stops'] = sorted(trip['stops'], key=lambda s: (s.get('day_number', 1), s['plan_order']))
     sync_status(trip)
-    return save(trip, require_existing=True)
+    return save(trip, require_existing=True, expected_updated_at=trip['updated_at'])
 
 
 class StartDay(BaseModel):
