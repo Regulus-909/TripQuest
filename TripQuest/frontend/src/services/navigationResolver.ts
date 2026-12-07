@@ -10,7 +10,7 @@ export interface ResolutionServices {
  recommend?:(body:unknown)=>Promise<{place:Place|null;reason:string}>;
  commit:(body:unknown)=>Promise<Trip>;
 }
-export async function resolveDayNavigation(trip:Trip,day:number,services:ResolutionServices,progress:(message:string)=>void,signal?:AbortSignal){
+export async function resolveDayNavigation(trip:Trip,day:number,services:ResolutionServices,progress:(message:string)=>void,signal?:AbortSignal,options:{keepLocated?:boolean}={}){
  const issues:ResolutionIssue[]=[],updates:{stop_id:string;source_name:string;place:Place;reason:string;verification_run_id?:string}[]=[];
  const transport=trip.travel_profile?.transport;
  let mapUnavailable=false;
@@ -46,7 +46,7 @@ export async function resolveDayNavigation(trip:Trip,day:number,services:Resolut
   // A missing mode tag on a legacy user-selected POI is not a reason to ask again.
   const wrongWall=(stop.name||'').includes('城墙')&&stop.place?.name.includes('村');
   const fuzzy=/附近|一带|城墙下|墙下|暂定|或/.test(stop.name)&&!stop.navigation_evidence;
-  if(stop.place&&(stop.navigation_manual||(!wrongWall&&!fuzzy&&(!stop.navigation_mode||stop.navigation_mode===transport))))continue;
+  if(stop.place&&(options.keepLocated||stop.navigation_manual||(!wrongWall&&!fuzzy&&(!stop.navigation_mode||stop.navigation_mode===transport))))continue;
   try{
    const result=await locate({stop_id:stop.id},stop.name);
    if(result.place)updates.push({stop_id:stop.id,source_name:stop.name,place:result.place,reason:result.reason,verification_run_id:result.verification_run_id});
