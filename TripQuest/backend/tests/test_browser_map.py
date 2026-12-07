@@ -192,3 +192,71 @@ def test_partial_route_preserves_specific_failure_reasons_and_rejects_wrong_gap(
     payload['gaps']=[{'stop_id':trip['stops'][0]['id'],'reason':'这个路段其实已经成功'}]
     assert client.post(base+'/plan/browser',json=payload).status_code==409
     assert client.get(base).json()['route']==before
+
+
+def test_map_coordinate_edit_rejects_old_route_even_if_poi_uid_stays_the_same(client):
+    base, trip, original = prepare(client)
+    before = client.get(base).json()
+    assert client.post(base + '/plan/browser', json={
+        'legs': original, 'expected_updated_at': before['updated_at'],
+    }).status_code == 200
+    old_version = client.get(base).json()['updated_at']
+    stop = trip['stops'][0]
+    moved = place(original[0]['to_uid'], .02)
+    edit = client.patch(base + '/stops/' + stop['id'], json={
+        'name': stop['name'], 'confirmed': True, 'place': moved, 'navigation_manual': True,
+    })
+    assert edit.status_code == 200
+    edited = edit.json()
+    assert edited['route'] is None and edited['status'] == 'draft'
+    assert edited['stops'][0]['navigation_manual']
+    assert client.post(base + '/plan/browser', json={
+        'legs': original, 'expected_updated_at': old_version,
+    }).status_code == 409
+    assert client.get(base).json()['route'] is None
+
+    new_legs = deepcopy(original)
+    point = {'lng': moved['lng'], 'lat': moved['lat']}
+    new_legs[0]['polyline'][-1] = new_legs[1]['polyline'][0] = point
+    new_route = client.post(base + '/plan/browser', json={
+        'legs': new_legs, 'expected_updated_at': edited['updated_at'],
+    })
+    assert new_route.status_code == 200
+    assert new_route.json()['route']['legs'][0]['polyline'][-1] == point
+
+
+def test_time_only_edit_preserves_road_but_new_address_invalidates_old_point(client):
+    base, trip, legs = prepare(client)
+    old_route = client.post(base + '/plan/browser', json={'legs': legs}).json()['route']
+    stop = trip['stops'][0]
+    url = base + '/stops/' + stop['id']
+    time_edit = client.patch(url, json={'name': stop['name'], 'duration_minutes': 46}).json()
+    assert time_edit['status'] == 'planned'
+    assert time_edit['route'] == old_route
+    assert time_edit['stops'][0]['duration_minutes'] == 46
+
+    address_edit = client.patch(url, json={'name': stop['name'], 'address': '新的测试地址'}).json()
+    assert address_edit['route'] is None
+    changed_stop = next(s for s in address_edit['stops'] if s['id'] == stop['id'])
+    assert changed_stop['place'] is None
+    assert changed_stop['address'] == '新的测试地址'
+
+
+def test_edit_origin_and_remove_stop_replans_current_adjacencies(client):
+    base, trip, legs = prepare(client)
+    assert client.post(base + '/plan/browser', json={'legs': legs}).status_code == 200
+    origin = place('new-origin', .015)
+    response = client.put(base + '/origin', json={'name': '新的出发地', 'place': origin})
+    assert response.status_code == 200 and response.json()['route'] is None
+    assert client.delete(base + '/stops/' + trip['stops'][0]['id']).status_code == 200
+    edited = client.get(base).json()
+    assert [s['id'] for s in edited['stops']] == [s['id'] for s in trip['stops'][1:]]
+    assert client.post(base + '/plan/browser', json={'legs': legs}).status_code == 409
+    changed = deepcopy(legs[1:])
+    changed[0]['from_uid'] = origin['uid']
+    changed[0]['polyline'][0] = {'lng': origin['lng'], 'lat': origin['lat']}
+    route = client.post(base + '/plan/browser', json={
+        'legs': changed, 'expected_updated_at': edited['updated_at'],
+    })
+    assert route.status_code == 200
+    assert route.json()['route']['legs'] == changed

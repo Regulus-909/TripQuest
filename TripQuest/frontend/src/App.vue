@@ -42,12 +42,13 @@ import RouteGuide from './components/RouteGuide.vue';
 import {abortable,isCancelled} from './services/routeTask';
 import {runMapAgent} from './services/mapAgent';
 import {missingOrigin} from './services/routePreflight';
+import {shouldRecalculateAfterEdit} from './services/routeEdits';
 import GuideWorkbench from "./components/GuideWorkbench.vue";
 import TravelJournal from "./components/TravelJournal.vue";
 import ProfileEditor from "./components/ProfileEditor.vue";
 import DayTabs from "./components/DayTabs.vue";
 import {archiveChangeKey,clearBrowserRecovery,type ArchiveChange} from './services/archiveState';
-import { useTrips, api, defaultProfile, profileImageUrl, type UserProfile, type Trip, type Stop } from "./store";
+import { useTrips, api, defaultProfile, profileImageUrl, type UserProfile, type Trip, type Stop, type Place } from "./store";
 const store = useTrips(),
   route = useRoute(),
   router = useRouter();
@@ -103,6 +104,8 @@ const routeProgress=ref(''),routeProblem=ref(''),routeIssues=ref<ResolutionIssue
 let routeController:AbortController|null=null;
 function cancelPlanning(){routeController?.abort();routeController=null;routeProgress.value='';routeProblem.value='';routeIssues.value=[];}
 watch([()=>route.query.trip,()=>route.query.day],()=>{cancelPlanning();mapActionId.value='';});
+watch(page, value=>{if(!['confirm','plan','explore'].includes(value))cancelPlanning();});
+onBeforeUnmount(cancelPlanning);
 const transportLabel=(mode?:string|null)=>({walking:'步行',driving:'驾车道路',cycling:'骑行',taxi:'打车道路参考',mixed:'混合出行'} as Record<string,string>)[mode||'']||'交通';
 const modalElement = ref<HTMLElement>();
 let previousFocus: HTMLElement | null = null;
@@ -362,6 +365,39 @@ async function fromGuide(trip: Trip) {
   await router.replace({path:'/confirm',query:{trip:trip.id,day:dayNumber.value}});
   if(resume){await nextTick();await plan();}
 }
+const editCandidates=ref<Place[]>([]), editPlace=ref<Place|null>(null);
+const editSearchBusy=ref(false), editSearchError=ref('');
+let editSearch: AbortController|null=null;
+function resetEditSearch() {
+  editSearch?.abort();
+  editSearch=null;
+  editCandidates.value=[];
+  editPlace.value=null;
+  editSearchError.value='';
+  editSearchBusy.value=false;
+}
+watch([editName,editAddress,modal,dayNumber],resetEditSearch);
+onBeforeUnmount(resetEditSearch);
+
+async function searchEditedPlace() {
+  const trip=current.value, keyword=editAddress.value.trim()||editName.value.trim();
+  if (!trip || !keyword || editSearchBusy.value) return;
+  resetEditSearch();
+  const controller=new AbortController();
+  editSearch=controller;
+  editSearchBusy.value=true;
+  try {
+    const candidates=await searchPlaces(keyword,trip.city,{signal:controller.signal,fresh:true});
+    if(controller.signal.aborted)return;
+    editCandidates.value=candidates;
+    if(!candidates.length)editSearchError.value='没有匹配地点，请换一个更具体的名称或地址。';
+  } catch(error) {
+    if(!controller.signal.aborted)editSearchError.value=(error as Error).message;
+  } finally {
+    if(editSearch===controller){editSearch=null;editSearchBusy.value=false;}
+  }
+}
+
 function edit(stop?: Stop) {
   editing.value = stop || null;
   editName.value = stop?.name || "";
@@ -371,16 +407,30 @@ function edit(stop?: Stop) {
   editLocked.value = stop?.order_locked || false;
   modal.value = "编辑地点";
 }
+async function applyMapEdit(action: (trip: Trip, day: number) => Promise<Trip>) {
+  if (!current.value || store.busy) return;
+  const before = current.value, number = dayNumber.value, editPage = page.value;
+  const saved = await store.act(() => action(before, number));
+  const after = current.value;
+  if (!saved || !after || after.id !== before.id || after.updated_at !== saved.updated_at
+      || dayNumber.value !== number || page.value !== editPage) return;
+  if (shouldRecalculateAfterEdit(before, after)) {
+    routeStepPoint.value = null;
+    await plan('original', true);
+  }
+}
 async function saveStop() {
-  if (!current.value || !editName.value.trim()) return;
-  await store.act(async () => {
-    await store.mutate(
-      `/trips/${current.value!.id}/stops${editing.value ? "/" + editing.value.id : ""}`,
-      editing.value ? "PATCH" : "POST",
+  const name = editName.value.trim(), stop = editing.value, picked = editPlace.value;
+  if (!name) return;
+  await applyMapEdit(async (trip, number) => {
+    const saved = await store.mutate(
+      `/trips/${trip.id}/stops${stop ? "/" + stop.id : ""}`,
+      stop ? "PATCH" : "POST",
       {
-        day_number: dayNumber.value,
-        name: editName.value.trim(),
-        address: editAddress.value.trim(),
+        day_number: number,
+        name,
+        address: picked?.address || editAddress.value.trim(),
+        ...(picked ? {place:picked,navigation_manual:true,navigation_reason:'由你在百度地图候选中选定'} : {}),
         duration_minutes: editDuration.value,
         period: editPeriod.value || null,
         order_locked: editLocked.value,
@@ -389,19 +439,20 @@ async function saveStop() {
     );
     modal.value = "";
     store.notify("地点已保存并确认");
+    return saved;
   });
 }
 async function confirm(stop: Stop) {
-  await store.act(() =>
-    store.mutate(`/trips/${current.value!.id}/stops/${stop.id}`, "PATCH", {
-      ...stop,
+  await applyMapEdit(trip =>
+    store.mutate(`/trips/${trip.id}/stops/${stop.id}`, "PATCH", {
+      name: stop.name,
       confirmed: true,
     }),
   );
 }
 async function remove(stop: Stop) {
-  await store.act(() =>
-    store.mutate(`/trips/${current.value!.id}/stops/${stop.id}`, "DELETE"),
+  await applyMapEdit(trip =>
+    store.mutate(`/trips/${trip.id}/stops/${stop.id}`, "DELETE"),
   );
 }
 function displayRouteGap(trip:Trip,gap:{stop_id:string;reason:string}):ResolutionIssue{
@@ -431,8 +482,8 @@ async function reviewRoutingIssues(){
  await store.act(async()=>{if(!await openRoutingReview(trip,dayNumber.value,issues))store.error='当前问题需要先恢复地图服务，重试后才能继续核查。';});
 }
 
-async function plan(mode = "original") {
- if(!current.value||store.busy)return;
+async function plan(_mode = "original", afterEdit = false) {
+ if(!current.value||store.busy||current.value.status==='active'||current.value.status==='finished')return;
  const snapshot=current.value,number=dayNumber.value,controller=new AbortController();
  routeController=controller;
  const task=<T,>(work:Promise<T>)=>abortable(work,controller.signal);
@@ -441,6 +492,7 @@ async function plan(mode = "original") {
  await store.act(async()=>{
   try{
    if(missingOrigin(snapshot)){
+    if(afterEdit)throw new Error('请先设置当天起点，再生成路线。');
     routeProgress.value='正在检查出发地点…';
     await openRoutingReview(snapshot,number,[{name:'当天起点',reason:'当天出发地点尚未明确，无法计算第一段路线。请询问实际出发地；如果用户希望从第一站开始，应记录用户的明确选择。'}],controller.signal);
     return;
@@ -449,13 +501,13 @@ async function plan(mode = "original") {
    const routeMode=snapshot.travel_profile?.transport||'mixed';
    const operational={...snapshot,travel_profile:{...snapshot.travel_profile,transport:routeMode,children:snapshot.travel_profile?.children??null}};
    if(routeMode==='transit')throw new Error('公交换乘线路尚未接入；不会把公交伪装成驾车或步行路线。');
-   routeProgress.value='正在连接百度地图服务…';
+   routeProgress.value=afterEdit?'地图已修改，正在重新计算当天路线…':'正在连接百度地图服务…';
    await task(loadBaidu());
    routeProgress.value='正在自动匹配导航点…';
    const prefix=`/trips/${snapshot.id}/navigation`;
    const resolution=await task(resolveDayNavigation(operational,number,{
     agent:(body,report)=>runMapAgent({...body as object,route_transport:routeMode},(path,payload)=>api(prefix+path,'POST',payload,controller.signal),executeMapTool,report,controller.signal),commit:body=>api<Trip>(prefix+'/resolve','POST',body,controller.signal)
-   },progress,controller.signal));
+   },progress,controller.signal,{keepLocated:afterEdit}));
    routeIssues.value=resolution.issues;
    const updated=resolution.trip;
    if(updated)store.current=updated;
@@ -465,23 +517,24 @@ async function plan(mode = "original") {
    try{route=await task(walkingPlan({...prepared,travel_profile:operational.travel_profile},progress,{allowPartial:true,excludeIds:resolution.issues.flatMap(i=>i.stop_id?[i.stop_id]:[]),signal:controller.signal}));}
    catch(error){
     if(isCancelled(error))throw error;
-    if(resolution.issues.length&&await openRoutingReview(prepared,number,resolution.issues,controller.signal))return;
+    if(!afterEdit&&resolution.issues.length&&await openRoutingReview(prepared,number,resolution.issues,controller.signal))return;
     throw error;
    }
    route.gaps=(route.gaps||[]).map(g=>({...g,reason:(resolution.issues.find(i=>i.stop_id===g.stop_id)?.reason||g.reason).slice(0,600)}));
    routeProgress.value='道路路线已返回，正在保存与绘制…';
-   const saved=await task(api<Trip>(`/trips/${snapshot.id}/plan/browser`,'POST',{day_number:number,transport:route.transport,legs:route.legs,partial:!route.complete,gaps:route.gaps},controller.signal));
+   const saved=await task(api<Trip>(`/trips/${snapshot.id}/plan/browser`,'POST',{day_number:number,expected_updated_at:prepared.updated_at,transport:route.transport,legs:route.legs,partial:!route.complete,gaps:route.gaps},controller.signal));
    if(store.current?.id===snapshot.id)store.current=saved;store.trips=store.trips.map(t=>t.id===saved.id?saved:t);
    if(!route.complete){
     const issues=(route.gaps||[]).map(g=>displayRouteGap(prepared,g));
     const originIssues=resolution.issues.filter(i=>!i.stop_id);
     const first=[...prepared.stops].sort((a,b)=>a.original_order-b.original_order)[0];
     routeIssues.value=[...originIssues,...issues.filter(i=>!(originIssues.length&&i.stop_id===first?.id&&/起点|上一站/.test(i.reason)))];
-    if(await openRoutingReview(saved,number,routeIssues.value,controller.signal))return;
+    if(!afterEdit&&await openRoutingReview(saved,number,routeIssues.value,controller.signal))return;
     routeProblem.value='部分道路未算出，请查看具体原因并重试；已有道路已保留。';
    }
-   if(current.value?.id===snapshot.id&&dayNumber.value===number)go('plan');
-  }catch(error){if(!isCancelled(error)){routeProblem.value=(error as Error).message;throw error;}}finally{if(routeController===controller){routeController=null;routeProgress.value='';}}
+   if(afterEdit&&route.complete)store.notify('当天路线已重新计算');
+   if(current.value?.id===snapshot.id&&dayNumber.value===number&&['confirm','plan'].includes(page.value))await go('plan');
+  }catch(error){if(!isCancelled(error)){routeProblem.value=(afterEdit?'地点已保存，重算未完成：':'')+(error as Error).message;if(!afterEdit)throw error;}}finally{if(routeController===controller){routeController=null;routeProgress.value='';}}
  });
 }
 
@@ -534,18 +587,22 @@ async function task(id: string, value: boolean) {
   );
 }
 async function saveOrigin() {
- if(!current.value||!originName.value.trim())return;
- const trip=current.value,day=dayNumber.value,name=originName.value.trim();
- await store.act(async()=>{
-  let place=trip.origin.place||null;
-  if(browserMapEnabled&&name!==trip.origin.name){
+ const name=originName.value.trim();
+ if(!name)return;
+ await applyMapEdit(async(trip,day)=>{
+  if(name===trip.origin.name){modal.value='';return trip;}
+  let place:Place|null=null;
+  if(browserMapEnabled){
    const body={day_number:day,origin_name:name,route_transport:trip.travel_profile?.transport||'mixed'},prefix=`/trips/${trip.id}/navigation`;
-   const query=await api<{queries:string[];city:string}>(prefix+'/queries','POST',body),candidates=[];
+   const query=await api<{queries:string[];city:string}>(prefix+'/queries','POST',body),candidates:Place[]=[];
    for(const keyword of query.queries)candidates.push(...await searchPlaces(keyword,query.city));
-   const result=await api<{place:typeof place;reason:string}>(prefix+'/recommend','POST',{...body,candidates:candidates.slice(0,24)});
+   const result=await api<{place:Place|null;reason:string}>(prefix+'/recommend','POST',{...body,candidates:candidates.slice(0,24)});
    place=result.place;if(!place)throw new Error(result.reason||'起点尚未可靠定位，原位置已保留。');
   }
-  await store.mutate(`/trips/${trip.id}/origin`,'PUT',{name,day_number:day,place});modal.value='';go('confirm');store.notify('起点已保存，可重新生成道路路线');
+  const saved=await store.mutate(`/trips/${trip.id}/origin`,'PUT',{name,day_number:day,place});
+  modal.value='';
+  store.notify('起点已保存');
+  return saved;
  });
 }
 
@@ -1111,6 +1168,7 @@ async function copyAddress() {
               <section v-if="mapActionStop" class="map-checkin" :aria-label="`${mapActionStop.name}地点卡片`">
                 <div class="map-checkin-heading"><div><span>当前地点</span><h3>{{mapActionStop.name}}</h3></div><button class="map-checkin-close" aria-label="关闭地点打卡" @click="mapActionId=''" ><PhX/></button></div>
                 <div v-if="mapActionNeighbors.length>1" class="map-checkin-neighbors"><small>此处有多个行程地点</small><button v-for="stop in mapActionNeighbors" :key="stop.id" :aria-pressed="stop.id===mapActionStop.id" @click="selectMapStop(stop.id)">{{stop.name}}</button></div>
+                <button v-if="current.status==='draft'||current.status==='planned'" class="map-checkin-button secondary" :disabled="store.busy" @click="edit(mapActionStop)"><PhPencilSimple/>编辑地图地点</button>
                 <p class="map-checkin-state">{{mapActionStop.status==='completed'?'已打卡':mapActionStop.status==='skipped'?'已跳过':'等待打卡'}}</p>
                 <template v-if="active"><button v-if="mapActionStop.status==='completed'" class="map-checkin-button secondary" :disabled="store.busy" @click="status(mapActionStop,'pending')"><PhArrowCounterClockwise/>撤销打卡</button>
                 <template v-else><button class="map-checkin-button" :disabled="store.busy" @click="status(mapActionStop,'completed',true)"><PhCheck/>手动打卡</button><button v-if="mapActionStop.status==='skipped'" class="map-checkin-restore" :disabled="store.busy" @click="status(mapActionStop,'pending')">恢复待完成</button></template></template>
@@ -1281,8 +1339,21 @@ async function copyAddress() {
             >地点地址<input
               v-model="editAddress"
               maxlength="200"
-              placeholder="手动填写地址，地图服务暂未配置"
+              placeholder="可填写具体地址，辅助百度地图定位"
           /></label>
+          <template v-if="browserMapEnabled">
+            <button type="button" class="outline wide" :disabled="editSearchBusy||store.busy||!(editName.trim()||editAddress.trim())" @click="searchEditedPlace">
+              {{editSearchBusy?'正在搜索…':'从百度地图搜索选点'}}
+            </button>
+            <p v-if="editSearchError" class="route-problem" role="status">{{editSearchError}}</p>
+            <div v-if="editCandidates.length" class="road-segments" aria-label="百度地图候选地点">
+              <article v-for="(candidate,i) in editCandidates" :key="i" :class="{chosen:editPlace===candidate}">
+                <button type="button" :aria-pressed="editPlace===candidate" @click="editPlace=candidate">
+                  <strong>{{candidate.name}}</strong><small>{{candidate.address}}</small>
+                </button>
+              </article>
+            </div>
+          </template>
           <div class="form-columns">
             <label
               >停留时间（分钟）<input
@@ -1303,8 +1374,8 @@ async function copyAddress() {
           </div>
           <label class="checkbox-line"
             ><input v-model="editLocked" type="checkbox" />锁定此地点顺序</label
-          ><button class="primary wide" :disabled="store.busy">
-            保存并确认地点
+          ><button class="primary wide" :disabled="store.busy||editSearchBusy">
+            {{editPlace?"保存地图点并重算":"保存并确认地点"}}
           </button>
         </form>
         <form v-else-if="modal === '设置起点'" @submit.prevent="saveOrigin">
@@ -1312,7 +1383,7 @@ async function copyAddress() {
             >从哪里出发<input v-model="originName" required maxlength="80"
           /></label>
           <p class="soft-text">
-            当前仅保存起点名称；配置百度地图后才能定位并规划道路。
+            修改后会按新起点重新定位并规划当天道路。
           </p>
           <button class="primary wide" :disabled="store.busy">保存起点</button>
         </form>

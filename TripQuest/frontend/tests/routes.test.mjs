@@ -290,3 +290,51 @@ test('resolver geocodes a user-entered origin name instead of asking for it agai
  },()=>{});
  assert.equal(originBody.origin_name,'南京南站');assert.deepEqual(result.issues,[]);
 });
+
+const routeEdits=await import(moduleUrl('../src/services/routeEdits.ts'));
+test('only saved route-input changes trigger automatic recalculation',()=>{
+ const snapshot={id:'trip',status:'planned',origin:{name:'酒店',place:from},stops:[
+  {id:'a',name:'东门',address:'东路',confirmed:true,place:to,original_order:0,duration_minutes:40},
+  {id:'b',name:'公园',address:'西路',confirmed:true,place:place('park'),original_order:1},
+ ]};
+ const changed=(mutate)=>{const next=structuredClone(snapshot);mutate(next);return routeEdits.shouldRecalculateAfterEdit(snapshot,next);};
+ assert.equal(changed(t=>{t.stops[0].duration_minutes=50;}),false);
+ assert.equal(changed(t=>{t.origin.place.lng+=.01;}),true);
+ assert.equal(changed(t=>{t.stops[0].place.lat+=.01;}),true);
+ assert.equal(changed(t=>{t.stops[0].address='新地址';}),true);
+ assert.equal(changed(t=>{t.stops.splice(0,1);}),true);
+ assert.equal(changed(t=>{t.stops.push({...t.stops[0],id:'c',original_order:3});}),true);
+ assert.equal(changed(t=>{[t.stops[0].original_order,t.stops[1].original_order]=[1,0];}),true);
+ assert.equal(changed(t=>{t.stops[0].name='新点';t.stops[0].confirmed=false;}),false);
+ assert.equal(changed(t=>{t.origin.place.lng+=.01;t.status='active';}),false);
+});
+
+test('road recalculation uses the current stop coordinates through Baidu driving JS service',async()=>{
+ const calls=sdkFor('DrivingRoute');
+ const before={...trip('driving'),id:'trip',status:'planned'};
+ const oldRoute=await baidu.walkingPlan(before);
+ const after=structuredClone(before);
+ after.stops[0].place.lng+=.025; // An edited point can keep its original UID.
+ assert.equal(routeEdits.shouldRecalculateAfterEdit(before,after),true);
+ const updated=await baidu.walkingPlan(after);
+ assert.equal(calls.length,2);
+ assert.equal(calls[1].mode,'DrivingRoute');
+ assert.notEqual(calls[0].end.lng,calls[1].end.lng);
+ assert.equal(updated.legs[0].polyline.at(-1).lng,after.stops[0].place.lng);
+ assert.equal(updated.legs[0].to_uid,oldRoute.legs[0].to_uid);
+});
+
+test('recalculating after a map edit keeps other confirmed POIs as-is',async()=>{
+ const trip={id:'keep',updated_at:'v1',origin:{name:'酒店',place:from},
+  travel_profile:{transport:'driving'},stops:[
+   {id:'known',name:'城墙附近',confirmed:true,place:to,navigation_mode:'walking',original_order:0},
+   {id:'new',name:'后续新地点',confirmed:true,place:null,original_order:1},
+  ]};
+ const calls=[];
+ const resolution=await resolver.resolveDayNavigation(trip,1,{
+  agent:async body=>{calls.push(body.stop_id);return {place:place('new'),reason:'verified'};},
+  commit:async body=>{assert.deepEqual(body.stops.map(s=>s.stop_id),['new']);return trip;},
+ },()=>{},undefined,{keepLocated:true});
+ assert.deepEqual(calls,['new']);
+ assert.deepEqual(resolution.issues,[]);
+});
